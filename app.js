@@ -3,7 +3,7 @@
  * 事業者向け: 車両 / 乗務員（担当車）/ 運用表 / 臨時便 / 設定
  */
 'use strict';
-const APP_VERSION = '2026-11-18';
+const APP_VERSION = '2027-01-01.6';
 
 /* ================= utilities ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -161,22 +161,24 @@ const yen = (v) => v == null ? '—' : `${v.toLocaleString('ja-JP')}円`;
 
 /* ================= app state (company side) ================= */
 const DEFAULT_SETTINGS = {
-  // p: 区間ごとの混雑発生率(%)、max: 1回の混雑の遅れ(分)、zlo〜zhi: 基準停（時間調整停留所）付近で1便あたりに生じる遅れ(分)
+  model: 3,      // 遅れの再現方法の版（古い設定を読み込んだときに混雑の値を入れ直すため）
+  // p: 区間ごとの小さな混雑の発生率(%)、max: 1回の混雑の遅れ(分)、cat: 遅れやすい地点で使う区分
   bands: [
-    { name: '早朝', cat: 'off', from: 0, to: 420, p: 0.5, max: 1, zlo: 0, zhi: 0.5 },
-    { name: '朝ラッシュ', cat: 'rush', from: 420, to: 570, p: 6.0, max: 2, zlo: 10, zhi: 20 },
-    { name: '日中', cat: 'day', from: 570, to: 960, p: 2.5, max: 1, zlo: 3.5, zhi: 5.5 },
-    { name: '夕ラッシュ', cat: 'rush', from: 960, to: 1140, p: 5.5, max: 2, zlo: 10, zhi: 20 },
-    { name: '夜', cat: 'day', from: 1140, to: 1320, p: 1.5, max: 1, zlo: 1, zhi: 3 },
-    { name: '深夜', cat: 'off', from: 1320, to: 2000, p: 0.5, max: 1, zlo: 0, zhi: 0.5 },
+    { name: '早朝', cat: 'off', from: 0, to: 420, p: 0.3, max: 1 },
+    { name: '朝ラッシュ', cat: 'rush', from: 420, to: 570, p: 2.0, max: 2 },
+    { name: '日中', cat: 'day', from: 570, to: 960, p: 1.0, max: 1 },
+    { name: '夕ラッシュ', cat: 'rush', from: 960, to: 1140, p: 2.0, max: 2 },
+    { name: '夜', cat: 'day', from: 1140, to: 1320, p: 0.6, max: 1 },
+    { name: '深夜', cat: 'off', from: 1320, to: 2000, p: 0.3, max: 1 },
   ],
-  recover: 4,    // 遅れているときに区間を1分詰められる確率(%)
+  recover: 20,   // 市街地の外で遅れているとき、区間の所要時間のうち取り戻せる割合(%)
+  severe: { off: 0, day: 2, rush: 5 }, // 市街地でひどい渋滞（いつもの2〜3倍）になる確率(%)
   trouble: 0.2,  // 停留所ごとの客とのトラブル発生率(%) 接客態度3のとき
   accident: 0.006, // 区間ごとの事故発生率(%) 運転技術3のとき
   turnaround: 1, // 折返し最小時間(分)
   prep: 10,      // 事故のあと代走車が車庫を出られるまでの時間(分)
   follow: 0.5,   // 続行運転で前のバスとあける間隔(分)
-  delayText: null, // 遅れやすい地点（停留所名,深夜早朝,日中,ラッシュ帯）。null は初期値（時間調整停留所）
+  delayText: null, // 遅れやすい地点（停留所名,深夜早朝,日中,ラッシュ帯,範囲）。null は delays.txt か初期値
 };
 const CAT_OF = (name) => /ラッシュ/.test(name) ? 'rush' : /早朝|深夜/.test(name) ? 'off' : 'day';
 const CAT_NAME = { off: '深夜早朝', day: '日中', rush: 'ラッシュ帯' };
@@ -184,7 +186,9 @@ function loadSettings() {
   const saved = LS.get('settings', {}) || {};
   const st = Object.assign({}, DEFAULT_SETTINGS, saved);
   st.bands = (st.bands || []).map((b) => ({ ...b, cat: b.cat || CAT_OF(b.name) }));
-  if (!Array.isArray(saved.bands) || !saved.bands.every((b) => 'zlo' in b)) { st.bands = JSON.parse(JSON.stringify(DEFAULT_SETTINGS.bands)); if (saved.recover === 12) st.recover = DEFAULT_SETTINGS.recover; }
+  // 遅れの再現方法を変えた版より前の設定は、混雑の値・取り戻しの値を新しい初期値にする（地点の文面は残す）
+  if (saved.model !== DEFAULT_SETTINGS.model) { st.bands = JSON.parse(JSON.stringify(DEFAULT_SETTINGS.bands)); st.recover = DEFAULT_SETTINGS.recover; st.severe = { ...DEFAULT_SETTINGS.severe }; st.model = DEFAULT_SETTINGS.model; if (st.delayText != null && !/,[^,]*,[^,]*,[^,]*,\s*\d/.test(st.delayText)) st.delayText = null; }
+  st.severe = Object.assign({}, DEFAULT_SETTINGS.severe, st.severe || {});
   return st;
 }
 const state = {
@@ -435,15 +439,7 @@ function driversOfVehicle(vid) {
 /* 回送時間（車庫→停留所）：路線網の最短所要時間をもとに推定 */
 function deadheadDist(depId) {
   G.dh ||= {}; if (G.dh[depId]) return G.dh[depId];
-  if (!G.graph) {
-    const g = {};
-    const add = (a, b, w) => { (g[a] ||= new Map()); if (!g[a].has(b) || g[a].get(b) > w) g[a].set(b, w); };
-    for (const s of Object.values(G.sys)) for (let i = 0; i < s.n - 1; i++) {
-      const a = s.stops[i].stopId, b = s.stops[i + 1].stopId; if (a === b) continue;
-      const w = Math.max(1, s.stops[i + 1].arr - s.stops[i].dep); add(a, b, w); add(b, a, w);
-    }
-    G.graph = g;
-  }
+  stopGraph();
   const src = G.depots.find((d) => d.id === depId)?.stopId; const dist = {};
   if (src) {
     dist[src] = 0; const done = new Set();
@@ -471,13 +467,42 @@ class MinHeap {
     return top;
   }
 }
-const F_ZONE = [1.3, 1.15, 1.0, 0.85, 0.7]; // 運転技術 → 基準停付近の遅れの倍率
 /* ================= 遅れやすい地点 =================
    1行に1地点：停留所名,深夜早朝の遅れ,日中の遅れ,ラッシュ帯の遅れ（分。「3」や「3~5」のように範囲も可） */
-function defaultDelayText() {
-  return '# 停留所名,深夜早朝の遅れ,日中の遅れ,ラッシュ帯の遅れ（分。3~5 のような範囲も可）\n' + G.D.stops.filter((x) => x.timeAdjust && G.stopSys[x.id]).map((x) => `${x.name},0~0.5,3.5~5.5,10~20`).join('\n');
+/* ================= 遅れやすい地点（市街地） =================
+   1行に1か所：停留所名,深夜早朝の遅れ,日中の遅れ,ラッシュ帯の遅れ,範囲
+   ・遅れは、その市街地を通り抜けるあいだに1便で増える遅れ（分。「8~15」のように範囲も可）
+   ・範囲は、その停留所から何停留所先までを市街地とするか（省略すると1） */
+function stopGraph() {
+  if (G.graph) return G.graph;
+  const g = {};
+  const add = (a, b, w) => { (g[a] ||= new Map()); if (!g[a].has(b) || g[a].get(b) > w) g[a].set(b, w); };
+  for (const s of Object.values(G.sys)) for (let i = 0; i < s.n - 1; i++) {
+    const a = s.stops[i].stopId, b = s.stops[i + 1].stopId; if (a === b) continue;
+    const w = Math.max(1, s.stops[i + 1].arr - s.stops[i].dep); add(a, b, w); add(b, a, w);
+  }
+  G.graph = g; return g;
 }
-/* 遅れやすい地点の文面：このブラウザで試している内容 → delays.txt → 初期値（時間調整を行う停留所）の順に使う */
+/* 停留所から hops 停留所以内の停留所 */
+function stopsWithin(id, hops) {
+  const g = stopGraph(); const seen = new Map([[id, 0]]); let cur = [id];
+  for (let h = 1; h <= hops; h++) { const nx = []; for (const u of cur) for (const v of (g[u]?.keys() || [])) if (!seen.has(v)) { seen.set(v, h); nx.push(v); } cur = nx; }
+  return seen;
+}
+/* 初期値：駅・バスターミナル・バスセンターの周りを市街地とし、発着する便の多い所ほど遅れやすくする */
+function defaultDelayText() {
+  const cnt = {}; for (const t of G.baseTrips) for (let i = t.s; i <= t.e; i++) if (t.times[i]) { const id = t.sys.stops[i].stopId; cnt[id] = (cnt[id] || 0) + 1; }
+  const core = G.stopsActive.filter((x) => /駅|ターミナル|バスセンター/.test(x.name) && !/トラック/.test(x.name)).sort((a, b) => (cnt[b.id] || 0) - (cnt[a.id] || 0));
+  const lines = core.map((x) => {
+    const n = cnt[x.id] || 0;
+    if (n >= 1500) return `${x.name},0~1,3~5,7~12,5`;
+    if (n >= 500) return `${x.name},0~0.5,2~4,4~8,4`;
+    if (n >= 150) return `${x.name},0~0.5,1~3,2~5,3`;
+    return `${x.name},0,0.5~2,2~4,2`;
+  });
+  return '# 停留所名,深夜早朝の遅れ,日中の遅れ,ラッシュ帯の遅れ,範囲（何停留所先までを市街地とするか）\n# 遅れは、その市街地を通り抜けるあいだに1便で増える遅れ（分）。3~5 のような範囲も書けます\n' + lines.join('\n');
+}
+/* 遅れやすい地点の文面：このブラウザで試している内容 → delays.txt → 初期値 の順に使う */
 function delayText() { return state.settings.delayText ?? window.DELAY_TEXT ?? defaultDelayText(); }
 function delaySource() { return state.settings.delayText != null ? 'trial' : window.DELAY_TEXT != null ? 'file' : 'default'; }
 function parseRange(v) {
@@ -496,27 +521,48 @@ function parseDelayPoints(text) {
     if (!st) { errors.push(`${n + 1}行目：停留所「${name}」が見つかりません`); return; }
     const vals = [parseRange(cols[1]), parseRange(cols[2]), parseRange(cols[3])];
     if (vals.some((v) => v === undefined)) { errors.push(`${n + 1}行目：遅れは数字（例：4、3~5）で書いてください`); return; }
-    points.set(st.id, { off: vals[0] || [0, 0], day: vals[1] || [0, 0], rush: vals[2] || [0, 0], line: n + 1 });
+    let hops = 1; if (cols[4] != null && cols[4] !== '') { hops = +String(cols[4]).normalize('NFKC').replace(/[^\d]/g, ''); if (!Number.isFinite(hops) || hops < 0 || hops > 15) { errors.push(`${n + 1}行目：範囲は0〜15の数字で書いてください`); return; } }
+    points.set(st.id, { off: vals[0] || [0, 0], day: vals[1] || [0, 0], rush: vals[2] || [0, 0], hops, line: n + 1 });
   });
   return { points, errors };
 }
 let delayCache = { ver: -1, val: null };
-function delayPoints() { if (delayCache.ver !== state.ver || !delayCache.val) delayCache = { ver: state.ver, val: parseDelayPoints(delayText()).points }; return delayCache.val; }
-/* 遅れやすい地点の手前1区間とその地点への区間で、その時間帯の目安まで遅れが広がる。
-   すでに前の便から遅れを引き継いでいるときは、そのぶん上乗せしない */
-function zonePlan(trip, rng, skill) {
+/* 市街地の一覧：中心の停留所ごとに、範囲内の停留所の集合 */
+function delayAreas() {
+  if (delayCache.ver === state.ver && delayCache.val) return delayCache.val;
+  const pts = parseDelayPoints(delayText()).points; const areas = []; const byStop = new Map();
+  for (const [id, pt] of pts) {
+    const set = stopsWithin(id, pt.hops); const a = { id, ...pt, set };
+    areas.push(a); for (const sid of set.keys()) { if (!byStop.has(sid)) byStop.set(sid, []); byStop.get(sid).push(a); }
+  }
+  delayCache = { ver: state.ver, val: { areas, byStop } }; return delayCache.val;
+}
+function delayPoints() { return new Map(delayAreas().areas.map((a) => [a.id, a])); }
+const F_ZONE = [1.3, 1.15, 1.0, 0.85, 0.7]; // 運転技術 → 市街地での遅れの倍率
+/* その日の道路の混み具合（日ごとに少し違い、たまにひどく混む日がある） */
+function dayTraffic(date) {
+  const r = rngFrom(hashStr('traffic|' + date)); let f = Math.exp(gauss(r) * 0.18); if (r() < 0.06) f *= 1.5; return f;
+}
+/* 便ごとの市街地での遅れの割り振り：区間（到着停留所の番号）→ その区間で増える遅れ（分） */
+function zonePlan(trip, rng, skill, dayF) {
   const T = trip.times; const served = []; for (let i = trip.s; i <= trip.e; i++) if (T[i]) served.push(i);
-  const pts = delayPoints(); const plan = { want: {}, tgt: {} };
-  served.forEach((i, p) => {
-    if (p === 0) return;
-    const pt = pts.get(trip.sys.stops[i].stopId); if (!pt) return;
-    const rg = pt[bandAt(T[i][0]).cat || 'day'] || [0, 0];
-    const target = (rg[0] + rng() * (rg[1] - rg[0])) * F_ZONE[skill]; if (target <= 0) return;
-    const put = (j, v) => { plan.want[j] = Math.max(plan.want[j] ?? 0, v); };
-    if (p >= 2) put(served[p - 1], target * 0.5);
-    put(i, target); plan.tgt[i] = target;
-  });
-  return plan;
+  const { areas, byStop } = delayAreas(); const add = {}; const inArea = new Set();
+  const used = new Set(); for (const i of served) for (const a of (byStop.get(trip.sys.stops[i].stopId) || [])) used.add(a);
+  for (const a of used) {
+    // この便が市街地の中を走る区間（区間の両端のどちらかが市街地）
+    const segs = []; let prev = null;
+    for (const i of served) { if (prev != null && (a.set.has(trip.sys.stops[i].stopId) || a.set.has(trip.sys.stops[prev].stopId))) segs.push([prev, i]); prev = i; }
+    if (!segs.length) continue;
+    const band = bandAt(T[segs[0][0]][1]); const cat = band.cat || 'day'; const rg = a[cat] || [0, 0];
+    let f = dayF * Math.exp(gauss(rng) * 0.3);
+    if (rng() * 100 < (state.settings.severe?.[cat] ?? 0)) f *= 2 + rng();
+    // 市街地の一部しか通らない便は、通る区間の割合だけ遅れる
+    const depth = Math.min(1, segs.length / Math.max(1, a.hops));
+    const total = (rg[0] + rng() * (rg[1] - rg[0])) * f * depth * F_ZONE[skill];
+    const w = segs.map(([x, y]) => Math.max(1, T[y][0] - T[x][1])); const sw = w.reduce((p, q) => p + q, 0);
+    segs.forEach(([, y], k) => { add[y] = Math.max(add[y] || 0, total * w[k] / sw); inArea.add(y); });
+  }
+  return { add, inArea };
 }
 /* 1日の運行をまとめて再現する（全バスを時刻順に1区間ずつ進める）。
    ・後ろのバスは前のバスを追い越さない（同じ区間では前のバスより先に着かず、停留所では前のバスの発車を待つ＝続行運転）
@@ -527,6 +573,7 @@ function simDay(date, noCarry = false) {
   const blocks = noCarry ? bf.blocks.filter((b) => !b.carryFrom) : bf.blocks;
   const di = dayIndex(date); const S = state.settings;
   const turn = S.turnaround ?? 1, prep = S.prep ?? 10, gapF = S.follow ?? 0.5;
+  const dayF = dayTraffic(date);
   const byTrip = new Map(), byBlock = [], usedD = new Set();
   const V = new Map(), order = {}, spareOrder = {};
   const vids = new Set(state.fleet.vehicles.map((v) => v.id));
@@ -564,7 +611,7 @@ function simDay(date, noCarry = false) {
     const sim = { trip, block: run.info.block, vehicle: run.vehicle, driver: run.driver, substitute: run.sub, cancelled: null, arr: new Array(T.length).fill(null), dep: new Array(T.length).fill(null), events: [], accident: null, endT: null };
     sim.dep[trip.s] = Math.max(T[trip.s][1], readyAt); sim.arr[trip.s] = sim.dep[trip.s];
     if (sim.dep[trip.s] - T[trip.s][1] >= 1) sim.events.push({ type: 'late', at: trip.s, min: sim.dep[trip.s] - T[trip.s][1], text: '前便の遅れを引き継いで発車' });
-    Object.assign(run, { k, sim, rng, skill, svc, zone: zonePlan(trip, rng, skill), lastTgt: 0 });
+    Object.assign(run, { k, sim, rng, skill, svc, zone: zonePlan(trip, rng, skill, dayF) });
     byTrip.set(trip.id, sim); run.info.sims.push(sim);
     push({ t: sim.dep[trip.s], kind: 'dep', run, i: trip.s });
   };
@@ -583,13 +630,10 @@ function simDay(date, noCarry = false) {
     const sRun = Math.max(0, T[j][0] - T[i][1]); const band = bandAt(T[i][1]);
     let extra = 0; const r1 = rng(), r2 = rng(), r3 = rng(), r4 = rng(), r5 = rng();
     if (r1 < (band.p / 100) * F_DELAY[run.skill]) { extra = 1 + Math.floor(r2 * band.max); sim.events.push({ type: 'jam', at: j, min: extra, text: `${stopName(st[i].stopId)}→${stopName(st[j].stopId)} 間で混雑` }); }
-    const lateNow = sim.dep[i] - T[i][1], inZone = run.zone.want[j] != null;
-    if (run.zone.tgt[i] != null) run.lastTgt = run.zone.tgt[i];
-    // 遅れの取り戻し：直前の地点の目安より大きく遅れているときは取り戻しやすい
-    const over = lateNow > Math.max(run.lastTgt ?? 0, inZone ? run.zone.want[j] : 0) + 1;
-    const recP = (over ? 45 : S.recover) / 100 * F_RECOVER[run.skill];
-    if (!extra && lateNow >= 1 && sRun >= (over ? 1 : 2) && (over || !inZone) && r2 < recP) extra = -Math.min(1, sRun * 0.5);
-    const z = inZone ? Math.max(0, run.zone.want[j] - lateNow) : 0;
+    const lateNow = sim.dep[i] - T[i][1], inZone = run.zone.inArea.has(j);
+    // 市街地では渋滞で時間がかかる。市街地の外では、遅れていれば所要時間の一部を取り戻せる
+    const z = inZone ? (run.zone.add[j] || 0) : 0;
+    if (!inZone && lateNow > 0 && extra <= 0) extra -= Math.min(lateNow, sRun * (S.recover / 100) * F_RECOVER[run.skill]);
     if (r3 < (S.accident / 100) * F_ACC[run.skill]) {
       const f = 0.2 + r4 * 0.6; const t = sim.dep[i] + Math.max(0.4, sRun + extra + z) * f;
       sim.accident = { from: i, to: j, f, t }; sim.endT = t;
@@ -597,7 +641,8 @@ function simDay(date, noCarry = false) {
       push({ t, kind: 'accident', run }); return;
     }
     let arr = sim.dep[i] + Math.max(0.4, sRun + extra + z);
-    const key = st[i].stopId + '>' + st[j].stopId; const L = segLast.get(key);
+    // 追い越さないのは同じ路線のバスどうし（別の路線のバスとは、道路が同じでも順番は決まらない）
+    const key = trip.sys.routeId + '|' + st[i].stopId + '>' + st[j].stopId; const L = segLast.get(key);
     let follow = false;
     if (L && arr < L.arr + gapF) { arr = L.arr + gapF; follow = true; }
     let d = j === trip.e ? arr : Math.max(T[j][1], arr);
@@ -1783,12 +1828,25 @@ function viewLogin() {
       <button class="btn primary" type="submit" style="width:100%">ログインする</button>
     </form>`;
   const pw = $('#lgPw'); pw.focus();
-  pw.oninput = () => { pw.value = pw.value.replace(/\D/g, '').slice(0, 8); };
+  // 全角数字（日本語入力のまま打ったとき）は半角にそろえる
+  const norm = (v) => v.replace(/[０-９]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xFEE0)).replace(/\D/g, '').slice(0, 8);
+  pw.removeAttribute('maxlength');
+  pw.oninput = () => { const v = norm(pw.value); if (v !== pw.value) pw.value = v; };
+  pw.addEventListener('compositionend', () => { pw.value = norm(pw.value); });
   $('#lgForm').onsubmit = (e) => {
     e.preventDefault(); const msg = $('#lgMsg');
     if (Date.now() < lockUntil) { msg.textContent = `入力の失敗が続いたため、${Math.ceil((lockUntil - Date.now()) / 1000)}秒後にもう一度お試しください。`; return; }
-    if (!/^\d{8}$/.test(pw.value)) { msg.textContent = 'パスワードは数字8桁で入力してください。'; return; }
-    if (pwHash(pw.value) === currentHash()) { sessionStorage.setItem(CFG.storagePrefix + 'admin', '1'); failCount = 0; route(); return; }
+    pw.value = norm(pw.value);
+    if (!/^\d{8}$/.test(pw.value)) { msg.textContent = `パスワードは数字8桁で入力してください（いま${pw.value.length}桁）。`; return; }
+    const h = pwHash(pw.value);
+    if (h === currentHash()) { sessionStorage.setItem(CFG.storagePrefix + 'admin', '1'); failCount = 0; route(); return; }
+    if (!CFG.adminPasswordHash && !LS.get('pwHash', null)) { msg.textContent = 'config.js が読み込めていないため、ログインできません。config.js がリポジトリにあるか確かめてください。'; return; }
+    // このブラウザだけで変えたパスワードが残っていて、config.js のパスワードが入力されたとき
+    if (LS.get('pwHash', null) && h === CFG.adminPasswordHash) {
+      msg.innerHTML = 'このブラウザには、以前に「設定」で変更したパスワードが保存されているため、config.js のパスワードでは入れません。<button class="btn sm" type="button" id="lgReset" style="margin-top:6px">このブラウザの変更を取り消してログインする</button>';
+      $('#lgReset').onclick = () => { LS.del('pwHash'); sessionStorage.setItem(CFG.storagePrefix + 'admin', '1'); failCount = 0; route(); };
+      return;
+    }
     failCount++; if (failCount >= 5) { lockUntil = Date.now() + 30000; failCount = 0; }
     msg.textContent = 'パスワードが違います。'; pw.value = ''; pw.focus();
   };
@@ -1799,7 +1857,7 @@ function viewAdmin(params) {
   const sub = ADMIN_TABS.some(([k]) => k === params[0]) ? params[0] : 'vehicles';
   app().innerHTML = `<div class="page-title" style="justify-content:space-between"><h1>事業者用ページ</h1><button class="btn sm" id="logout">ログアウト</button></div>
     <nav class="subnav">${ADMIN_TABS.map(([k, n]) => `<a href="#/admin/${k}" ${k === sub ? 'aria-current="page"' : ''}>${n}</a>`).join('')}</nav><div id="adm"></div>`;
-  $('#logout').onclick = () => { sessionStorage.removeItem(CFG.storagePrefix + 'admin'); location.hash = '#/timetable'; };
+  $('#logout').onclick = () => { sessionStorage.removeItem(CFG.storagePrefix + 'admin'); location.hash = '#/'; };
   ({ vehicles: admVehicles, drivers: admDrivers, blocks: admBlocks, temps: admTemps, settings: admSettings })[sub]();
 }
 const depotOptions = (sel, extra = '') => extra + G.depots.map((d) => `<option value="${esc(d.id)}" ${d.id === sel ? 'selected' : ''}>${esc(d.name)}</option>`).join('');
@@ -2476,7 +2534,7 @@ function admSettings() {
       <div class="tablewrap"><table class="data"><thead><tr><th>時間帯</th><th>時刻</th><th>区分</th><th>混雑の発生率（区間ごと・%）</th><th>混雑1回の遅れ（最大・分）</th></tr></thead><tbody>${S.bands.map((b, i) => `<tr><td>${esc(b.name)}</td><td>${fmt(b.from)}〜${b.to >= 1440 + 180 ? '終車' : fmt(b.to)}</td><td><select name="c${i}" style="width:auto;min-height:34px;padding:4px 8px">${Object.entries(CAT_NAME).map(([k, v]) => `<option value="${k}" ${b.cat === k ? 'selected' : ''}>${v}</option>`).join('')}</select></td><td><input type="number" step="0.1" min="0" max="100" name="p${i}" value="${b.p}" style="width:100px"></td><td><input type="number" min="1" max="15" name="m${i}" value="${b.max}" style="width:80px"></td></tr>`).join('')}</tbody></table></div>
       <h3 style="font-size:15px;margin-top:6px">遅れやすい地点（delays.txt）</h3>
       <div class="note" style="border-color:${delaySource() === 'trial' ? 'var(--warn)' : 'var(--brand)'}">${delaySource() === 'file' ? 'リポジトリの <code>delays.txt</code> を読み込んでいます。内容を変えるときは delays.txt を編集してコミットしてください。' : delaySource() === 'trial' ? '<b>このブラウザだけで、下の内容を試しています。</b>公開サイトに反映するには「delays.txt として書き出す」で作ったファイルをリポジトリの delays.txt と置き換えてください。' : '<code>delays.txt</code> を読み込めなかったため、初期値（時間調整を行う停留所）を使っています。ローカルで index.html を直接開いた場合はファイルを読み込めません。'}</div>
-      <p class="small muted" style="margin:0">1行に1地点ずつ「<b>停留所名,深夜早朝の遅れ,日中の遅れ,ラッシュ帯の遅れ</b>」（分）で書きます。「4」のような数字のほか、「3~5」のように範囲も書けます。その地点と手前の区間で、バスの遅れがその時間帯の目安まで広がります（すでに遅れているときは上乗せしません）。停留所名はひらがなでも書けます。#で始まる行は無視します。</p>
+      <p class="small muted" style="margin:0">1行に1か所ずつ「<b>停留所名,深夜早朝の遅れ,日中の遅れ,ラッシュ帯の遅れ,範囲</b>」で書きます。駅前やバスターミナルなど、渋滞しやすい市街地の中心の停留所と、その周り何停留所までを市街地とするか（範囲）を書きます。遅れは、その市街地を通り抜けるあいだに1便で増える遅れ（分）で、「8~15」のように範囲も書けます。ときどき「ひどい渋滞」になり、いつもの2〜3倍遅れます。市街地の外では、遅れていると少しずつ取り戻します。停留所名はひらがなでも書けます。#で始まる行は無視します。</p>
       <textarea name="delayText" rows="10" spellcheck="false" style="font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px" placeholder="富谷西,0,4,15">${esc(delayText())}</textarea>
       <div id="dlCheck" class="small"></div>
       <div class="row"><button class="btn sm" type="button" id="dlExport">delays.txt として書き出す</button>${delaySource() === 'trial' ? '<button class="btn sm" type="button" id="dlFile">試すのをやめて delays.txt に戻す</button>' : ''}<button class="btn sm" type="button" id="dlDefault">初期値（時間調整を行う停留所）を入れる</button><button class="btn sm" type="button" id="dlClear">すべて消す</button></div>
@@ -2484,12 +2542,14 @@ function admSettings() {
       <div class="grid2">
         <label class="field"><span>事故の発生率（区間ごと・%）</span><input type="number" step="0.001" min="0" max="5" name="acc" value="${S.accident}"></label>
         <label class="field"><span>乗客とのトラブル発生率（停留所ごと・%）</span><input type="number" step="0.01" min="0" max="20" name="tro" value="${S.trouble}"></label>
-        <label class="field"><span>遅れを1分取り戻せる確率（%）</span><input type="number" step="1" min="0" max="100" name="rec" value="${S.recover}"></label>
+        <label class="field"><span>市街地の外で取り戻せる割合（所要時間の%）</span><input type="number" step="1" min="0" max="60" name="rec" value="${S.recover}"></label>
+        <label class="field"><span>ひどい渋滞の確率（日中・%）</span><input type="number" step="0.5" min="0" max="50" name="sevd" value="${S.severe.day}"></label>
+        <label class="field"><span>ひどい渋滞の確率（ラッシュ帯・%）</span><input type="number" step="0.5" min="0" max="50" name="sevr" value="${S.severe.rush}"></label>
         <label class="field"><span>折返しに必要な時間（分）</span><input type="number" min="0" max="30" name="turn" value="${S.turnaround}"></label>
         <label class="field"><span>続行運転で前のバスとあける間隔（分）</span><input type="number" step="0.1" min="0" max="5" name="follow" value="${S.follow ?? 0.5}"></label>
         <label class="field"><span>事故から代走車が出庫できるまで（分）</span><input type="number" min="0" max="180" name="prep" value="${S.prep ?? 10}"></label>
       </div>
-      <p class="note">運転技術1〜5で、遅延の発生率は ${F_DELAY.join('・')} 倍、事故の発生率は ${F_ACC.join('・')} 倍になります。接客態度1〜5で、トラブルの発生率は ${F_TROUBLE.join('・')} 倍になります。</p>
+      <p class="note">運転技術1〜5で、小さな混雑の発生率は ${F_DELAY.join('・')} 倍、市街地での遅れは ${F_ZONE.join('・')} 倍、事故の発生率は ${F_ACC.join('・')} 倍になります。接客態度1〜5で、トラブルの発生率は ${F_TROUBLE.join('・')} 倍になります。</p>
       <div class="row"><button class="btn primary" type="submit">設定を保存する</button><button class="btn" type="button" id="sfReset">初期値に戻す</button></div>
     </form>
     <form class="panel stack" id="pf" autocomplete="off">
@@ -2532,7 +2592,7 @@ function admSettings() {
     S.bands = S.bands.map((b, i) => ({ ...b, cat: f['c' + i].value, p: clamp(+f['p' + i].value || 0, 0, 100), max: clamp(Math.round(+f['m' + i].value || 1), 1, 15) }));
     const base = (window.DELAY_TEXT ?? defaultDelayText()).trim();
     S.delayText = f.delayText.value.trim() === base ? null : f.delayText.value;
-    S.accident = clamp(+f.acc.value || 0, 0, 5); S.trouble = clamp(+f.tro.value || 0, 0, 20); S.recover = clamp(+f.rec.value || 0, 0, 100); S.turnaround = clamp(Math.round(+f.turn.value || 0), 0, 30); S.prep = clamp(Math.round(+f.prep.value || 0), 0, 180); S.follow = clamp(+f.follow.value || 0, 0, 5);
+    S.accident = clamp(+f.acc.value || 0, 0, 5); S.trouble = clamp(+f.tro.value || 0, 0, 20); S.recover = clamp(+f.rec.value || 0, 0, 60); S.severe = { ...S.severe, day: clamp(+f.sevd.value || 0, 0, 50), rush: clamp(+f.sevr.value || 0, 0, 50) }; S.turnaround = clamp(Math.round(+f.turn.value || 0), 0, 30); S.prep = clamp(Math.round(+f.prep.value || 0), 0, 180); S.follow = clamp(+f.follow.value || 0, 0, 5);
     saveSettings(); toast('設定を保存しました');
   };
   const dlChk = () => {
@@ -2685,10 +2745,17 @@ function route() {
   cleanupFns.forEach((f) => f()); cleanupFns = [];
   $$('dialog').forEach((d) => d.close());
   const parts = location.hash.replace(/^#\/?/, '').split('/').filter(Boolean);
-  const name = parts[0] || 'timetable';
-  $$('#nav a').forEach((a) => { if (a.dataset.r === name) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
-  const v = { timetable: viewTimetable, stop: viewStop, search: viewSearch, live: viewLive, route: viewRoute, admin: viewAdmin }[name] || viewTimetable;
-  v(parts.slice(1));
+  const views = { home: viewHome, timetable: viewTimetable, rtt: viewRTT, stop: viewStop, search: viewSearch, live: viewLive, route: viewRoute, info: viewInfo, guide: viewGuide, news: viewNews, company: viewCompany, fan: viewFan, admin: viewAdmin };
+  const name = views[parts[0]] ? parts[0] : 'home';
+  const sec = SITE.sections[name] ?? '';
+  $$('#nav a, #util a').forEach((a) => { if (a.dataset.r === sec) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
+  document.body.dataset.sec = sec || 'home';
+  views[name](parts.slice(1));
+  // 時刻・乗換のページには切り替えタブを付ける
+  if (sec === 'bus') app().insertAdjacentHTML('afterbegin', secTabs(SITE.busTabs, name, ''));
+  const t = { home: '', bus: '時刻・乗換', info: '運行情報', guide: '乗り方・運賃', news: 'お知らせ', company: '会社案内', fan: 'バスファンの方へ', admin: '事業者用' }[sec || 'home'];
+  document.title = t ? `${t}｜${CFG.companyName}` : `${CFG.companyName} 公式サイト`;
+  document.body.classList.remove('menu-open'); $('#menuBtn')?.setAttribute('aria-expanded', 'false');
   window.scrollTo(0, 0);
 }
 async function boot() {
@@ -2702,10 +2769,11 @@ async function boot() {
   if (!D || !Array.isArray(D.trips)) { app().innerHTML = '<div class="panel empty">案内データ（data フォルダまたは data.js）を読み込めませんでした。</div>'; return; }
   buildIndex(D);
   loadRefData();
-  if (D.project) { CFG.companyName = D.project; $('#brandName').textContent = D.project; document.title = `${D.project} バス案内`; $('.disc').textContent = D.project.slice(0, 1); }
+  if (D.project) { CFG.companyName = D.project; $$('.brandName').forEach((e) => { e.textContent = D.project; }); $$('.disc').forEach((e) => { e.textContent = D.project.slice(0, 1); }); }
   loadFleet();
   const ve = $('#appVer'); if (ve) ve.textContent = `　アプリの版：${APP_VERSION}`;
   window.addEventListener('hashchange', route);
+  const mb = $('#menuBtn'); if (mb) mb.onclick = () => { const o = document.body.classList.toggle('menu-open'); mb.setAttribute('aria-expanded', String(o)); };
   route();
 }
 boot();
