@@ -114,7 +114,7 @@
 | `news.js` | お知らせ |
 | `app.js` | アプリ本体 |
 | `config.js` | 会社名・事業者用パスワード（ハッシュ値） |
-| `data/` | 案内用データ（分割出力）。`manifest.json` と、そこに書かれた停留所・路線・系統・便・運賃・運用のファイル。公開サイトではこちらを優先して読み込みます |
+| `data/` | 案内用データ（分割出力）。`manifest.json` と、そこに書かれたファイル（`stops.json` と営業所ごとの `depots/*.json`）。公開サイトではこちらを優先して読み込みます |
 | `data.js` | 案内用データ（1ファイル形式）。ローカルで index.html を直接開いたときに使います |
 | `names.js` | 乗務員のランダム生成に使う姓・名のリスト |
 | `delays.txt` | 遅れやすい地点の設定（1行1地点。下の「遅れの目安と続行運転」を参照） |
@@ -156,7 +156,16 @@ GitHub Pages は公開の反映に1〜数分かかります。画面下の「ア
 
 ## 案内データの更新（分割出力）
 
-時刻表作成アプリの分割出力（ZIP）を展開し、中身（`manifest.json`、`stops.json`、`trips/` など）をリポジトリの `data` フォルダにそのまま置いてコミットします。`data/manifest.json` があれば、アプリはそこに書かれたファイルを読み込んで使います。ファイルの分け方（路線ごと・part1.json のようなまとめ方など）が変わっても、`manifest.json` の `files` に書かれた種類（`stops`・`routes`・`systems`・`trips`・`fareTables`・`fareTypes`・`depots`・`duties`）をもとに読み込みます。
+時刻表作成アプリの分割出力（ZIP）を展開し、中身をリポジトリの `data` フォルダにそのまま置いてコミットします。`data/manifest.json` があれば、アプリはそこに書かれたファイルを読み込んで使います。次の2つの形式に対応しています。
+
+| 形式（manifest.json の format） | 中身 |
+|---|---|
+| `busplan-guide-depots`（version 3、2027年1月〜） | `stops.json`（停留所と共通設定）と `depots/{営業所ID}.json`（その営業所の路線・系統・便・運賃表・運用）。`depots/_unassigned.json` は管轄営業所のない系統 |
+| `busplan-guide-split`（version 2） | `stops.json`・`routes.json`・`systems.json`・`trips/`・`fares/`・`operations/` |
+
+- 形式を切り替えるときは、`data` フォルダの古いファイル（`routes.json`・`systems.json`・`trips/`・`fares/`・`operations/` など）を消してから新しい中身を置くと、混ざらずに済みます（残っていても manifest.json に書かれていないファイルは読みません）。
+- 変更のあったファイルだけが入ったZIP（manifest.json の `changed` が false のファイルが入っていない）は、`data` フォルダに上書きで置けば、変わっていないファイルはそのまま使われます。
+- 営業所が増えたり、なくなったりしたときは、開いたときに自動で車両と乗務員を合わせます。なくなった営業所の車両・乗務員は車両の足りない営業所へ転属し（転属記録に残ります）、車両も乗務員もいない新しい営業所には、運用に必要な台数の車両と乗務員を用意します。
 
 ローカルで `index.html` を直接開いたときはブラウザの制限で `data` フォルダを読めないため、`data.js` を使います。`data.js` は、事業者用ページ → 設定 →「data.js として書き出す」で、いま表示している案内データから作れます。
 

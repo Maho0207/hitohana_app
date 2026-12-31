@@ -3,7 +3,7 @@
  * 事業者向け: 車両 / 乗務員（担当車）/ 運用表 / 臨時便 / 設定
  */
 'use strict';
-const APP_VERSION = '2027-01-01.6';
+const APP_VERSION = '2027-01-01.7';
 
 /* ================= utilities ================= */
 const $ = (s, r = document) => r.querySelector(s);
@@ -1125,6 +1125,58 @@ function defaultFleet() {
   caches.blocks.clear();
   return state.fleet;
 }
+/* 案内データの営業所が変わったとき（廃止・新設）に、車両と乗務員を合わせる
+   - なくなった営業所の車両・乗務員は、車両の足りない営業所へ転属（転属記録に残す）
+   - 車両も乗務員もいない新しい営業所には、必要な台数の車両と乗務員を自動で用意する */
+function syncDepots() {
+  const f = state.fleet; const ids = new Set(G.depots.map((d) => d.id)); if (!ids.size) return null;
+  const orphanV = f.vehicles.filter((v) => !ids.has(v.depot)), orphanD = f.drivers.filter((d) => !ids.has(d.depot));
+  const emptyDeps = G.depots.filter((d) => !f.vehicles.some((v) => v.depot === d.id) && !f.drivers.some((x) => x.depot === d.id));
+  if (!orphanV.length && !orphanD.length) {
+    // 新しい営業所でも、運用がなければ何もしない
+    if (!emptyDeps.length) return null;
+  }
+  const needVeh = {}, perDepot = {};
+  for (const ds of [firstWk('weekday'), firstWk('weekend')]) { const bf = blocksFor(ds); for (const d of G.depots) { needVeh[d.id] = Math.max(needVeh[d.id] || 0, bf.needVeh[d.id] || 0); perDepot[d.id] = Math.max(perDepot[d.id] || 0, bf.perDepot[d.id] || 0); } }
+  const target = (id) => (needVeh[id] ? vehicleTarget(id, needVeh[id]) : 0);
+  const have = (id) => f.vehicles.filter((v) => v.depot === id && v.status !== '休車').length;
+  const at = new Date().toISOString(); const log = []; const msg = [];
+  const shortest = () => { let best = null, gap = 0; for (const d of G.depots) { const g = target(d.id) - have(d.id); if (g > gap) { gap = g; best = d.id; } } return best; };
+  // なくなった営業所の車両（担当乗務員も一緒に）
+  let nv = 0, nd = 0;
+  for (const v of orphanV.sort((a, b) => (+b.year || 0) - (+a.year || 0))) {
+    const to = shortest() || G.depots.reduce((a, d) => (target(d.id) - have(d.id) > target(a.id) - have(a.id) ? d : a), G.depots[0]).id;
+    const from = v.depot; v.depot = to; nv++;
+    log.push({ at, kind: 'vehicle', id: v.id, label: v.no, from, to, note: '案内データで営業所がなくなったための転属' });
+    for (const d of f.drivers.filter((x) => x.vehicleId === v.id && !ids.has(x.depot))) { const fr = d.depot; d.depot = to; nd++; log.push({ at, kind: 'driver', id: d.id, label: `${driverName(d)}（${d.empNo}）`, from: fr, to, note: `担当車 ${v.no} と一緒に` }); }
+  }
+  // 残りの乗務員：運用に対して人の足りない営業所へ
+  const needD = (id) => Math.ceil((perDepot[id] || 0) * 1.15) - f.drivers.filter((d) => d.depot === id && d.status !== '休職').length;
+  for (const d of f.drivers.filter((x) => !ids.has(x.depot))) {
+    const to = G.depots.reduce((a, x) => (needD(x.id) > needD(a.id) ? x : a), G.depots[0]).id;
+    const fr = d.depot; d.depot = to; nd++; const veh = f.vehicles.find((v) => v.id === d.vehicleId); if (veh && veh.depot !== to) d.vehicleId = null;
+    log.push({ at, kind: 'driver', id: d.id, label: `${driverName(d)}（${d.empNo}）`, from: fr, to, note: '案内データで営業所がなくなったための転属' });
+  }
+  if (nv || nd) msg.push(`なくなった営業所の車両${nv}台・乗務員${nd}人を、ほかの営業所へ転属しました。`);
+  // 新しい営業所（車両も乗務員もいない）に車両と乗務員を用意
+  const made = [];
+  for (const dep of G.depots.filter((d) => !f.vehicles.some((v) => v.depot === d.id) && !f.drivers.some((x) => x.depot === d.id))) {
+    if (!needVeh[dep.id]) continue;
+    const rng = rngFrom(hashStr('ichika-new-depot|' + dep.id));
+    const n = Math.max(0, target(dep.id) - have(dep.id));
+    const vs = n ? genVehicles(n, { depot: dep.id, yearFrom: 2008, yearTo: 2026 }, rng) : [];
+    f.vehicles.push(...vs);
+    const nDr = Math.max(Math.round(have(dep.id) * 1.9), Math.ceil((perDepot[dep.id] || 0) * 1.15)) - f.drivers.filter((d) => d.depot === dep.id).length;
+    if (nDr > 0) f.drivers.push(...genDrivers(nDr, { depot: dep.id, ageMin: 19, ageMax: 90, maleRatio: 65 }, rng));
+    if (vs.length || nDr > 0) made.push(`${dep.name}（車両${vs.length}台・乗務員${Math.max(0, nDr)}人）`);
+  }
+  if (made.length) msg.push(`新しい営業所 ${made.join('、')} を用意しました。`);
+  if (!msg.length) return null;
+  caches.blocks.clear(); autoAssign(); caches.blocks.clear();
+  if (log.length) f.transfers = (f.transfers || []).concat(log).slice(-1000);
+  return msg.join(' ');
+}
+function firstWk(kind) { let ds = dateStr(new Date()); for (let i = 0; i < 14; i++, ds = addDays(ds, 1)) if (dayInfo(ds).wk === kind) return ds; return ds; }
 function loadFleet() {
   const pub = window.FLEET_DATA || null;
   const saved = LS.get('fleet', null);
@@ -1135,6 +1187,8 @@ function loadFleet() {
     if (!LS.get('settings', null) && pub.settings) { LS.set('settings', pub.settings); state.settings = loadSettings(); LS.del('settings'); }
   } else defaultFleet();
   state.dutyNotice = syncDuties();
+  caches.blocks.clear();
+  const dn = syncDepots(); if (dn) state.dutyNotice = [state.dutyNotice, dn].filter(Boolean).join(' ');
   if (saved || state.dutyNotice) LS.set('fleet', state.fleet);
   caches.blocks.clear(); caches.sim.clear();
 }
@@ -2681,6 +2735,22 @@ function assembleSplit(manifest, files) {
   const by = (kind) => manifest.files.filter((f) => kindKey(f.kind) === kindKey(kind)).map((f) => files[f.path]).filter((x) => x != null);
   const flat = (arr) => arr.flatMap((x) => (Array.isArray(x) ? x : x && typeof x === 'object' && Array.isArray(x.items) ? x.items : [x]));
   const uniq = (arr) => { const seen = new Set(); return arr.filter((x) => !x?.id || (!seen.has(x.id) && seen.add(x.id))); };
+  // 営業所別の出力（format: busplan-guide-depots、version 3）：stops.json＋depots/{営業所ID}.json
+  if (manifest.format === 'busplan-guide-depots' || manifest.files.some((f) => kindKey(f.kind) === 'depot')) {
+    const st = by('stops')[0] || {}; const common = st.common || {};
+    const deps = manifest.files.filter((f) => kindKey(f.kind) !== 'stop').map((f) => files[f.path]).filter((x) => x && typeof x === 'object' && !Array.isArray(x) && (x.trips || x.systems));
+    const all = (k) => deps.flatMap((d) => (Array.isArray(d[k]) ? d[k] : []));
+    const fareSeen = new Set();
+    const fares = all('fares').filter((f) => { const k = `${f.routeId}|${f.lineId}`; if (fareSeen.has(k)) return false; fareSeen.add(k); return true; });
+    return {
+      format: 'busplan-guide', version: manifest.version, generatedAt: manifest.generatedAt, project: manifest.project,
+      days: common.days || manifest.days, settings: common.settings || manifest.settings || {}, schema: manifest.schema,
+      stops: uniq(Array.isArray(st) ? st : st.stops || []), routes: uniq(all('routes')), systems: uniq(all('systems')), trips: uniq(all('trips')),
+      fares: { types: common.fareTypes || [], childRule: common.childRule, nightMultiplier: common.nightMultiplier, routes: fares },
+      operations: { depots: uniq(deps.map((d) => d.depot).filter(Boolean)), duties: uniq(all('duties')) },
+      source: 'split',
+    };
+  }
   const ft = by('fareTypes')[0];
   return {
     format: 'busplan-guide', version: manifest.version, generatedAt: manifest.generatedAt, project: manifest.project,
@@ -2732,7 +2802,13 @@ async function guideFromFiles(fileList) {
     const base = mf.slice(0, mf.length - 'manifest.json'.length); const manifest = JSON.parse(texts[mf]);
     if (!Array.isArray(manifest.files)) throw new Error('manifest.json に files がありません');
     const files = {}; const missing = [];
-    for (const f of manifest.files) { const t = texts[base + f.path]; if (t == null) missing.push(f.path); else files[f.path] = JSON.parse(t); }
+    for (const f of manifest.files) {
+      const t = texts[base + f.path];
+      if (t != null) { files[f.path] = JSON.parse(t); continue; }
+      // 変更のないファイルが入っていない（差分の）ZIP：いま公開中の data フォルダから読む
+      if (f.changed === false) { try { const r = await fetch('data/' + f.path, { cache: 'no-cache' }); if (r.ok) { files[f.path] = await r.json(); continue; } } catch { /* noop */ } }
+      missing.push(f.path);
+    }
     if (missing.length) throw new Error(`足りないファイルがあります：${missing.slice(0, 3).join('、')}${missing.length > 3 ? ` ほか${missing.length - 3}件` : ''}`);
     return assembleSplit(manifest, files);
   }
